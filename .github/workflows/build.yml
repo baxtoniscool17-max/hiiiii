@@ -1,4 +1,4 @@
-name: Build piOS image
+name: PI OS
 
 on:
   workflow_dispatch:
