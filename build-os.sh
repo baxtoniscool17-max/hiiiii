@@ -39,17 +39,66 @@ EOF
 
   cat > "$root/opt/piOS/run.sh" <<'EOF'
 #!/bin/sh
-# wait for the SPI display, then run piOS
+# Find the SPI display, run piOS, and leave a log on the boot partition for troubleshooting.
 . /etc/piOS.conf
+BOOTLOG=/boot/firmware/piOS-log.txt
+LOG=/var/log/piOS.log
+touch "$LOG" 2>/dev/null
+[ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 200000 ] && : > "$LOG"
+
+# an empty file named piOS-recalibrate on the boot partition forces touch calibration
+if [ -e /boot/firmware/piOS-recalibrate ]; then
+  rm -f /var/lib/piOS/calibration.json /boot/firmware/piOS-recalibrate
+fi
+
+pick_fb() {
+  for f in /sys/class/graphics/fb*; do
+    [ -e "$f/virtual_size" ] || continue
+    if [ "$(cat "$f/virtual_size")" = "480,320" ]; then echo "/dev/$(basename "$f")"; return 0; fi
+  done
+  for f in /sys/class/graphics/fb*; do
+    [ -e "$f/name" ] || continue
+    case "$(cat "$f/name")" in *vc4*|*BCM*|*bcm*|*simple*) continue ;; esac
+    echo "/dev/$(basename "$f")"; return 0
+  done
+  [ -e /dev/fb1 ] && { echo /dev/fb1; return 0; }
+  return 1
+}
+
+diag() {
+  {
+    echo "piOS log - $(date)"
+    echo "kernel: $(uname -r)"
+    echo "--- framebuffers"
+    for f in /sys/class/graphics/fb*; do
+      [ -e "$f" ] || continue
+      echo "$(basename "$f"): name=$(cat "$f/name") size=$(cat "$f/virtual_size") bpp=$(cat "$f/bits_per_pixel") stride=$(cat "$f/stride")"
+    done
+    echo "--- drm"; ls /sys/class/drm 2>&1
+    echo "--- input devices"; grep -E "Name=|Handlers=" /proc/bus/input/devices
+    echo "--- display/touch kernel messages"
+    dmesg | grep -i -E "ili9486|ads7846|spi|fbtft|mipi|piscreen|waveshare|drm" | tail -40
+    echo "--- config.txt"; grep -n -i -E "dtoverlay|dtparam" /boot/firmware/config.txt
+    echo "--- piOS output"; tail -40 "$LOG" 2>/dev/null
+  } > "$BOOTLOG" 2>&1
+}
+
+FB=""
 i=0
-while [ ! -e /dev/fb1 ] && [ "$i" -lt 40 ]; do sleep 1; i=$((i + 1)); done
-if [ ! -e /dev/fb1 ]; then
-  echo "piOS: /dev/fb1 never appeared - the SPI display driver did not load" >&2
+while [ -z "$FB" ] && [ "$i" -lt 60 ]; do
+  FB="$(pick_fb)" || FB=""
+  [ -n "$FB" ] || { sleep 1; i=$((i + 1)); }
+done
+if [ -z "$FB" ]; then
+  echo "piOS: no SPI display framebuffer appeared" >> "$LOG"
+  diag
   sleep 30
   exit 1
 fi
+
+( sleep 20; diag; sleep 70; diag ) &
 export PIOS_HOME=/var/lib/piOS
-exec /usr/bin/python3 /opt/piOS/piOS.py $TOUCH_ARGS
+exec /usr/bin/python3 /opt/piOS/piOS.py --fb "$FB" $TOUCH_ARGS 2>>"$LOG"
 EOF
   chmod 755 "$root/opt/piOS/run.sh"
 
@@ -75,16 +124,16 @@ EOF
   # display + touch overlay, using whichever one this kernel ships
   cfg="$boot/config.txt"
   [ -f "$cfg" ] || { warn "no config.txt on the boot partition; creating one"; : > "$cfg"; }
-  if [ -d "$boot/overlays" ] && [ ! -f "$boot/overlays/waveshare35a.dtbo" ]; then
-    if [ -f "$boot/overlays/piscreen.dtbo" ] && [ -f "$boot/overlays/ads7846.dtbo" ]; then
-      warn "no waveshare35a overlay in this OS; using piscreen + ads7846 instead"
-      block=$'dtparam=spi=on\ndtoverlay=piscreen,speed=24000000,rotate=90\ndtoverlay=ads7846,cs=1,penirq=17,speed=1000000,pmax=255,xohms=60'
-    else
-      warn "NO SPI display overlay in this OS image - the 3.5in screen may stay blank."
-      block=$'dtparam=spi=on\ndtoverlay=waveshare35a,rotate=90,speed=24000000,fps=30'
-    fi
+  if [ -f "$boot/overlays/waveshare35a.dtbo" ]; then
+    # older kernels: classic fbtft driver
+    block=$'dtparam=spi=on\ndtoverlay=waveshare35a,rotate=90,speed=16000000,fps=30'
+  elif [ -f "$boot/overlays/piscreen.dtbo" ] || [ ! -d "$boot/overlays" ]; then
+    # current kernels: the DRM driver for the Waveshare 3.5in / PiScreen (ILI9486). The
+    # overlay already includes the touch controller, so no separate ads7846 line.
+    block=$'dtparam=spi=on\ndtoverlay=piscreen,drm,rotate=90,speed=16000000'
   else
-    block=$'dtparam=spi=on\ndtoverlay=waveshare35a,rotate=90,speed=24000000,fps=30'
+    warn "NO usable SPI display overlay in this OS image - the 3.5in screen may stay blank."
+    block=$'dtparam=spi=on\ndtoverlay=piscreen,drm,rotate=90,speed=16000000'
   fi
   sed -i '/# piOS BEGIN/,/# piOS END/d' "$cfg"
   printf '\n# piOS BEGIN\n%s\n# piOS END\n' "$block" >> "$cfg"

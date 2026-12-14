@@ -164,6 +164,7 @@ class Touch:
         self.swap, self.inv_x, self.inv_y = swap_xy, inv_x, inv_y
         self.ax = (0, 4095)
         self.ay = (0, 4095)
+        self.raw, self.ok, self.cal = (0, 0), False, load_cal()
         path = device or self.find()
         if not path:
             print("no touchscreen device found", file=sys.stderr)
@@ -177,6 +178,7 @@ class Touch:
         self.ay = self.absinfo(1)
         print("touch:", path, self.ax, self.ay, file=sys.stderr)
         threading.Thread(target=self.loop, daemon=True).start()
+        self.ok = True
 
     @staticmethod
     def find():
@@ -205,6 +207,8 @@ class Touch:
         return (0, 4095)
 
     def scale(self, rx, ry):
+        if self.cal:
+            return apply_cal(self.cal, rx, ry)
         fx = (rx - self.ax[0]) / float(max(1, self.ax[1] - self.ax[0]))
         fy = (ry - self.ay[0]) / float(max(1, self.ay[1] - self.ay[0]))
         if self.swap:
@@ -227,8 +231,10 @@ class Touch:
                     if t == 3:
                         if c == 0:
                             rx = v
+                            self.raw = (rx, ry)
                         elif c == 1:
                             ry = v
+                            self.raw = (rx, ry)
                     elif t == 1 and c == 0x14A:
                         down = bool(v)
                         x, y = self.scale(rx, ry)
@@ -249,33 +255,147 @@ class Touch:
         return out
 
 
+# --------------------------------------------------------- calibration ----
+# Four taps (left, right, top, bottom) work out the touch axes for any panel
+# orientation, so nothing has to be guessed or configured by hand.
+
+CAL_M = 40
+CAL_FILE = "calibration.json"
+
+
+def cal_points():
+    return [(CAL_M, H // 2), (W - CAL_M, H // 2), (W // 2, CAL_M), (W // 2, H - CAL_M)]
+
+
+def fit_cal(left, right, top, bottom):
+    """Four raw samples -> {"swap","x","y"} or None if the taps do not make sense."""
+    dx = (right[0] - left[0], right[1] - left[1])
+    swap = abs(dx[1]) > abs(dx[0])
+    ui, vi = (1, 0) if swap else (0, 1)
+    x1, x2 = left[ui], right[ui]
+    y1, y2 = top[vi], bottom[vi]
+    if abs(x2 - x1) < 600 or abs(y2 - y1) < 600:
+        return None
+    # the x taps must barely move the other axis, and the y taps likewise
+    if abs(right[vi] - left[vi]) > 0.4 * abs(x2 - x1) or abs(bottom[ui] - top[ui]) > 0.4 * abs(y2 - y1):
+        return None
+    return {"swap": swap, "x": [x1, x2], "y": [y1, y2]}
+
+
+def apply_cal(cal, rx, ry):
+    u, v = (ry, rx) if cal["swap"] else (rx, ry)
+    x1, x2 = cal["x"]
+    y1, y2 = cal["y"]
+    sx = CAL_M + (u - x1) * (W - 2 * CAL_M) / float(x2 - x1)
+    sy = CAL_M + (v - y1) * (H - 2 * CAL_M) / float(y2 - y1)
+    return int(min(max(sx, 0), W - 1)), int(min(max(sy, 0), H - 1))
+
+
+def load_cal():
+    try:
+        with open(os.path.join(HOME, CAL_FILE)) as f:
+            c = json.load(f)
+        if len(c["x"]) == 2 and len(c["y"]) == 2 and c["x"][0] != c["x"][1] and c["y"][0] != c["y"][1]:
+            return {"swap": bool(c["swap"]), "x": [float(v) for v in c["x"]], "y": [float(v) for v in c["y"]]}
+    except Exception:
+        pass
+    return None
+
+
+def save_cal(cal):
+    try:
+        os.makedirs(HOME, exist_ok=True)
+        with open(os.path.join(HOME, CAL_FILE), "w") as f:
+            json.dump(cal, f)
+    except Exception as e:
+        print("could not save calibration:", e, file=sys.stderr)
+
+
+def run_calibration(screen, fb, touch):
+    """Full-screen tap-the-cross routine. Returns the calibration, or None if nobody tapped."""
+    pts = cal_points()
+    msg = ""
+    for attempt in range(6):
+        raws = []
+        for i, (cx, cy) in enumerate(pts):
+            screen.fill((12, 14, 20))
+            text(screen, "Touch the cross  (%d/4)" % (i + 1), F["med"], WHITE, (W // 2, 120), "center")
+            if msg:
+                text(screen, msg, F["label"], (255, 200, 90), (W // 2, 150), "center")
+            pygame.draw.line(screen, WHITE, (cx - 16, cy), (cx + 16, cy), 2)
+            pygame.draw.line(screen, WHITE, (cx, cy - 16), (cx, cy + 16), 2)
+            pygame.draw.circle(screen, (255, 59, 48), (cx, cy), 4)
+            fb.show(screen)
+            touch.poll()
+            got, t0 = None, time.time()
+            while got is None:
+                for kind, x, y in touch.poll():
+                    if kind == "up":
+                        got = touch.raw
+                if got is None:
+                    if time.time() - t0 > 120:
+                        return None
+                    time.sleep(0.03)
+            raws.append(got)
+            time.sleep(0.5)
+        cal = fit_cal(*raws)
+        if cal:
+            save_cal(cal)
+            screen.fill((12, 14, 20))
+            text(screen, "Touch calibrated", F["med"], (52, 199, 89), (W // 2, H // 2), "center")
+            fb.show(screen)
+            time.sleep(1.0)
+            return cal
+        msg = "That did not look right - try again"
+    return None
+
+
 # ----------------------------------------------------------- framebuffer --
 
 
 class FB:
-    """Writes RGB565 to the SPI framebuffer, only touching bands that changed."""
+    """Writes to the SPI framebuffer, only touching bands that changed.
+    Works with 16-bit (RGB565) and 32-bit (XRGB8888) framebuffers and any row stride."""
     BAND = 16
 
     def __init__(self, path):
         self.f = open(path, "r+b", buffering=0)
-        self.mm = mmap.mmap(self.f.fileno(), W * H * 2)
+        sysd = "/sys/class/graphics/%s/" % os.path.basename(path)
+
+        def rd(name, default):
+            try:
+                with open(sysd + name) as fh:
+                    return fh.read().strip()
+            except Exception:
+                return default
+
+        self.bpp = int(os.environ.get("PIOS_FB_BPP") or rd("bits_per_pixel", "16"))
+        vw, vh = [int(v) for v in rd("virtual_size", "%d,%d" % (W, H)).split(",")]
+        self.bytes = self.bpp // 8
+        self.stride = int(rd("stride", str(vw * self.bytes)))
+        self.rows = min(H, vh)
+        self.rowlen = min(W, vw) * self.bytes
+        self.mm = mmap.mmap(self.f.fileno(), self.stride * vh)
         self.prev = None
+        print("framebuffer %s: %dx%d %dbpp stride %d" % (path, vw, vh, self.bpp, self.stride), file=sys.stderr)
 
     def show(self, surf):
         raw = bytes(surf.get_buffer().raw)
-        pitch = surf.get_pitch()
-        if pitch != W * 2:
-            raw = b"".join(raw[y * pitch:y * pitch + W * 2] for y in range(H))
-        row = W * 2
-        for y in range(0, H, self.BAND):
-            h = min(self.BAND, H - y)
-            a, b = y * row, (y + h) * row
-            if self.prev is None or raw[a:b] != self.prev[a:b]:
-                self.mm[a:b] = raw[a:b]
+        pitch, full = surf.get_pitch(), W * self.bytes
+        if pitch != full:
+            raw = b"".join(raw[y * pitch:y * pitch + full] for y in range(H))
+        for y0 in range(0, self.rows, self.BAND):
+            y1 = min(y0 + self.BAND, self.rows)
+            if self.prev is None or raw[y0 * full:y1 * full] != self.prev[y0 * full:y1 * full]:
+                for y in range(y0, y1):
+                    o = y * self.stride
+                    self.mm[o:o + self.rowlen] = raw[y * full:y * full + self.rowlen]
         self.prev = raw
 
 
-def new_surface():
+def new_surface(bpp=16):
+    if bpp == 32:
+        return pygame.Surface((W, H), 0, 32, (0xFF0000, 0x00FF00, 0x0000FF, 0))
     return pygame.Surface((W, H), 0, 16, (0xF800, 0x07E0, 0x001F, 0))
 
 
@@ -640,8 +760,8 @@ class SettingsApp(App):
             text(s, k, F["label"], (0, 0, 0), (24, y + 8))
             text(s, v, F["label"], (120, 120, 128), (W - 24, y + 8), "topright")
             y += 36
-        for i, (label, col) in enumerate((("Restart", (255, 149, 0)), ("Shut Down", (255, 59, 48)))):
-            r = pygame.Rect(12 + i * (W // 2 - 6), H - HOME_BAR_H - 40, W // 2 - 18, 34)
+        for i, (label, col) in enumerate((("Restart", (255, 149, 0)), ("Shut Down", (255, 59, 48)), ("Calibrate", (10, 132, 255)))):
+            r = pygame.Rect(12 + i * 152, H - HOME_BAR_H - 40, 144, 34)
             rrect(s, col, r, 10)
             text(s, label, F["label"], WHITE, r.center, "center")
             self.btns[label] = r
@@ -668,7 +788,10 @@ class SettingsApp(App):
             return
         for label, r in self.btns.items():
             if r.collidepoint(x, y):
-                self.confirm = label
+                if label == "Calibrate":
+                    self.shell.want_cal = True
+                else:
+                    self.confirm = label
 
 
 class DoodleApp(App):
@@ -2455,6 +2578,7 @@ class Shell:
         self.modem = modem if modem is not None else Modem(self.store)
         self.shown_call = None
         self.banner_tap = False
+        self.want_cal = False
         self.state = load_state()
         self.persist = {}
         self.current = None
@@ -2798,6 +2922,42 @@ def selftest():
         shell.draw(scr)
         bt.stop = True
 
+    # --- touch calibration works for every panel orientation
+    import itertools
+    for swap, ix, iy in itertools.product((False, True), repeat=3):
+        def raw_for(sx, sy):
+            fx, fy = sx / float(W - 1), sy / float(H - 1)
+            fx = 1 - fx if ix else fx
+            fy = 1 - fy if iy else fy
+            a, b = 200 + fx * 3700, 200 + fy * 3700
+            return (b, a) if swap else (a, b)
+        L, R, T, B = [raw_for(x, y) for x, y in cal_points()]
+        cal = fit_cal(L, R, T, B)
+        assert cal and cal["swap"] == swap, (swap, ix, iy, cal)
+        for sx, sy in [(10, 10), (240, 160), (470, 310), (100, 250)]:
+            gx, gy = apply_cal(cal, *raw_for(sx, sy))
+            assert abs(gx - sx) <= 4 and abs(gy - sy) <= 4, (swap, ix, iy, (sx, sy), (gx, gy))
+    assert fit_cal((100, 100), (110, 105), (100, 100), (105, 110)) is None, "tiny taps accepted"
+    assert fit_cal((200, 200), (3900, 3900), (200, 200), (3900, 3900)) is None, "diagonal taps accepted"
+    save_cal(cal)
+    assert load_cal() == {"swap": cal["swap"], "x": [float(v) for v in cal["x"]], "y": [float(v) for v in cal["y"]]}
+    shell.open("settings")
+    shell.draw(scr)
+    click(shell.current.btns["Calibrate"])
+    assert shell.want_cal, "Calibrate button did nothing"
+    shell.want_cal = False
+    shell.go_home()
+
+    # --- 32-bit framebuffer is handled too
+    os.environ["PIOS_FB_BPP"] = "32"
+    p32 = "/tmp/piOS_fbtest32.bin"
+    with open(p32, "wb") as f:
+        f.write(b"\0" * (W * H * 4))
+    fb32 = FB(p32)
+    assert fb32.bpp == 32 and fb32.stride == W * 4
+    fb32.show(new_surface(32))
+    del os.environ["PIOS_FB_BPP"]
+
     # persistence
     again = PhoneStore(os.path.join(HOME, "phone.json"))
     assert len(again.msgs) == len(store.msgs) and len(again.calls) == len(store.calls)
@@ -2836,10 +2996,12 @@ def main():
     if window:
         screen, fb, touch = pygame.display.get_surface(), None, None
     else:
-        screen = new_surface()
         fb = FB(opt("--fb", "/dev/fb1"))
+        screen = new_surface(fb.bpp)
         touch = Touch(bool(opt("--swap-xy", 1)), bool(opt("--invert-x", 0)),
                       bool(opt("--invert-y", 1)), opt("--touch-dev", "") or None)
+        if touch.ok and (touch.cal is None or "--recalibrate" in args):
+            touch.cal = run_calibration(screen, fb, touch) or touch.cal
     store = PhoneStore(os.path.join(HOME, "phone.json"))
     port = opt("--modem-port", "")
     if not port:
@@ -2868,6 +3030,10 @@ def main():
                     events.append(("up", e.pos[0], e.pos[1]))
         elif touch:
             events = touch.poll()
+        if touch and shell.want_cal:
+            shell.want_cal = False
+            touch.cal = run_calibration(screen, fb, touch) or touch.cal
+            events, dirty = [], True
         for ev in events:
             shell.handle(*ev)
             dirty = True
